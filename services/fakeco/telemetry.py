@@ -1,19 +1,20 @@
 """OpenTelemetry setup: traces and logs over OTLP/HTTP to the collector. See exporting() for when it exports.
 No metrics: the traces have every request, and the collector sends the pod and container metrics (k8s/collector.yaml)."""
-import logging, os
+import contextlib, contextvars, logging, os
 
 from opentelemetry import trace
 from opentelemetry._logs import get_logger_provider, set_logger_provider
 from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 
 from . import config
 
 _done = False
 _version = config.VERSION   # the service.version of everything that leaves this process from now on; a release flag change sets a new one (api.change_marker)
+_run_attributes = contextvars.ContextVar("fakeco_run_attributes", default=None)   # what run_attributes() puts on every span that starts inside it
 
 
 def version():
@@ -46,6 +47,25 @@ class VersionStamp(SpanExporter):
         return self.inner.force_flush(timeout_millis)
 
 
+class RunAttributes(SpanProcessor):
+    """Puts the attributes of run_attributes() on every span that starts inside it, in this process: the HTTP calls of an agent's tools, the
+    requests to the model provider. init() adds it to the tracer provider."""
+    def on_start(self, span, parent_context=None):
+        attrs = _run_attributes.get()
+        if attrs:
+            span.set_attributes(attrs)
+
+
+@contextlib.contextmanager
+def run_attributes(attrs):
+    """Every span that starts in this block, and in the tasks it starts, gets `attrs` (RunAttributes). The agent loop puts app.customer.id here."""
+    token = _run_attributes.set({**(_run_attributes.get() or {}), **attrs})
+    try:
+        yield
+    finally:
+        _run_attributes.reset(token)
+
+
 def exporting():
     """Export only when an endpoint is set, and on one machine (FAKECO_LOCAL=1) only when FAKECO_EXPORT=1 too: a developer's shell may carry an
     OTEL_EXPORTER_OTLP_ENDPOINT that is not meant for this system."""
@@ -74,6 +94,7 @@ def init(service):
         return
     _done = True
     tp = TracerProvider(resource=resource(service))
+    tp.add_span_processor(RunAttributes())
     if exporting():
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         tp.add_span_processor(BatchSpanProcessor(VersionStamp(OTLPSpanExporter()), schedule_delay_millis=2000))
